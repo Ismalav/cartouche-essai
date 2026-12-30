@@ -21,26 +21,33 @@ async function empreinte(octets) {
   return [...somme].map(octet => octet.toString(16).padStart(2, '0')).join('')
 }
 
-async function trajet(connexion) {
+async function paireChoisie(connexion) {
   const mesures = await connexion.getStats()
   const transport = [...mesures.values()].find(m => m.type === 'transport' && m.selectedCandidatePairId)
   const paire = transport
     ? mesures.get(transport.selectedCandidatePairId)
     : [...mesures.values()].find(m => m.type === 'candidate-pair' && m.nominated && m.state === 'succeeded')
-  if (!paire) return 'inconnu'
-  const ici = mesures.get(paire.localCandidateId)
-  const enFace = mesures.get(paire.remoteCandidateId)
+  return paire && {paire, ici: mesures.get(paire.localCandidateId), enFace: mesures.get(paire.remoteCandidateId)}
+}
+
+// Même réseau local : adresse privée en face, ou même début d'adresse IPv6 (les 4 premiers groupes).
+async function memeReseau(connexion) {
+  const choix = await paireChoisie(connexion)
+  const [ici, enFace] = [choix?.ici.address, choix?.enFace.address]
+  if (!ici || !enFace) return null
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|fe80|f[cd])/i.test(enFace)) return true
+  const debut = adresse => new URL(`http://[${adresse}]`).hostname.slice(1, -1).split(':').slice(0, 4).join(':')
+  return ici.includes(':') && enFace.includes(':') ? debut(ici) === debut(enFace) : false
+}
+
+async function trajet(connexion) {
+  const choix = await paireChoisie(connexion)
+  if (!choix) return 'inconnu'
+  const {paire, ici, enFace} = choix
   const famille = [ici, enFace].map(c => c.address).find(Boolean)
   const version = famille ? (famille.includes(':') ? ' IPv6' : ' IPv4') : ''
   const delai = Math.round((paire.currentRoundTripTime ?? 0) * 1000)
   return `${ici.candidateType}/${enFace.candidateType} ${ici.protocol}${version}, ${delai} ms`
-}
-
-// Compare les adresses publiques des deux appareils sans les montrer ni les envoyer en clair.
-async function signatureBox(connexion, code) {
-  const mesures = [...(await connexion.getStats()).values()]
-  const publique = mesures.find(m => m.type === 'local-candidate' && m.candidateType === 'srflx' && m.address?.includes('.'))
-  return publique ? empreinte(new TextEncoder().encode(code + publique.address)) : 'inconnue'
 }
 
 const pause = duree => new Promise(fini => setTimeout(fini, duree))
@@ -92,9 +99,6 @@ async function lancer(code) {
   const fichier = salon.makeAction('fichier', {kind: 'request'})
   const boutons = salon.makeAction('boutons')
   const echo = salon.makeAction('echo')
-  const box = salon.makeAction('box')
-  let boxEnFace
-  box.onMessage(recue => (boxEnFace = recue))
   let fichierRecu
   const tourDeLautre = new Promise(fini => (fichierRecu = fini))
   fichier.onRequest(async octets => {
@@ -123,11 +127,7 @@ async function lancer(code) {
     await pause(3000)
     bilan.trajet = await trajet(connection)
     bilan.reseau = navigator.connection?.type ?? 'inconnu'
-    const boxIci = await signatureBox(connection, code)
-    await box.send(boxIci, {target: peerId})
-    await pause(2000)
-    const connues = boxIci !== 'inconnue' && boxEnFace && boxEnFace !== 'inconnue'
-    bilan.memeBox = connues ? boxIci === boxEnFace : null
+    bilan.memeBox = await memeReseau(connection)
     dire(`Trajet : ${bilan.trajet}`)
     dire(`Même box : ${bilan.memeBox === null ? 'impossible à dire' : bilan.memeBox ? 'OUI' : 'non'} (réseau : ${bilan.reseau})`)
     try {
