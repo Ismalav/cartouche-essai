@@ -30,8 +30,20 @@ async function trajet(connexion) {
   if (!paire) return 'inconnu'
   const ici = mesures.get(paire.localCandidateId)
   const enFace = mesures.get(paire.remoteCandidateId)
-  return `${ici.candidateType}/${enFace.candidateType} ${ici.protocol}`
+  const famille = [ici, enFace].map(c => c.address).find(Boolean)
+  const version = famille ? (famille.includes(':') ? ' IPv6' : ' IPv4') : ''
+  const delai = Math.round((paire.currentRoundTripTime ?? 0) * 1000)
+  return `${ici.candidateType}/${enFace.candidateType} ${ici.protocol}${version}, ${delai} ms`
 }
+
+// Compare les adresses publiques des deux appareils sans les montrer ni les envoyer en clair.
+async function signatureBox(connexion, code) {
+  const mesures = [...(await connexion.getStats()).values()]
+  const publique = mesures.find(m => m.type === 'local-candidate' && m.candidateType === 'srflx' && m.address?.includes('.'))
+  return publique ? empreinte(new TextEncoder().encode(code + publique.address)) : 'inconnue'
+}
+
+const pause = duree => new Promise(fini => setTimeout(fini, duree))
 
 async function mesurerFichier(fichier, pair) {
   const octets = new Uint8Array(TAILLE_FICHIER)
@@ -80,7 +92,16 @@ async function lancer(code) {
   const fichier = salon.makeAction('fichier', {kind: 'request'})
   const boutons = salon.makeAction('boutons')
   const echo = salon.makeAction('echo')
-  fichier.onRequest(octets => empreinte(octets))
+  const box = salon.makeAction('box')
+  let boxEnFace
+  box.onMessage(recue => (boxEnFace = recue))
+  let fichierRecu
+  const tourDeLautre = new Promise(fini => (fichierRecu = fini))
+  fichier.onRequest(async octets => {
+    const somme = await empreinte(octets)
+    setTimeout(fichierRecu, 1000)
+    return somme
+  })
   boutons.onMessage((numero, {peerId}) => echo.send(numero, {target: peerId}).catch(() => {}))
 
   const alarme = setTimeout(() => {
@@ -97,13 +118,26 @@ async function lancer(code) {
     delete bilan.echec
     bilan.connexion = Math.round(performance.now() - depart)
     dire(`Connecté en ${(bilan.connexion / 1000).toFixed(1)} s`)
-    bilan.trajet = await trajet(salon.getPeers()[peerId].connection)
+    const {connection} = salon.getPeers()[peerId]
+    const {peerId: moi} = await salon.getSelf()
+    await pause(3000)
+    bilan.trajet = await trajet(connection)
+    bilan.reseau = navigator.connection?.type ?? 'inconnu'
+    const boxIci = await signatureBox(connection, code)
+    await box.send(boxIci, {target: peerId})
+    await pause(2000)
+    const connues = boxIci !== 'inconnue' && boxEnFace && boxEnFace !== 'inconnue'
+    bilan.memeBox = connues ? boxIci === boxEnFace : null
     dire(`Trajet : ${bilan.trajet}`)
+    dire(`Même box : ${bilan.memeBox === null ? 'impossible à dire' : bilan.memeBox ? 'OUI' : 'non'} (réseau : ${bilan.reseau})`)
     try {
-      await mesurerFichier(fichier, peerId)
       await mesurerBoutons(boutons, echo, peerId)
+      if (moi > peerId) await tourDeLautre
+      await mesurerFichier(fichier, peerId)
+      if (moi < peerId) await tourDeLautre
+      bilan.trajetFin = await trajet(connection)
       bilan.fini = true
-      dire('Terminé. Fais une photo de cet écran.')
+      dire('Terminé.')
     } catch (erreur) {
       bilan.echec = String(erreur)
       dire(`Essai interrompu : ${erreur.message}`)
